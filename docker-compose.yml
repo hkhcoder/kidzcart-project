@@ -1,0 +1,238 @@
+name: kidzcart
+
+services:
+
+  mysql:
+    image: mysql:8.4
+    container_name: kidzcart-mysql
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      MYSQL_USER: ${MYSQL_USER}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD}
+    volumes:
+      - mysql-data:/var/lib/mysql
+      - ./db/kids_marketplace_mysql_init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    networks:
+      - kidzcart-net
+    healthcheck:
+      # Passes once MySQL answers on port 3306 (no password needed for a ping).
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1"]
+
+  mongo:
+    image: mongo:8.0
+    container_name: kidzcart-mongo
+    environment:
+      MONGO_INITDB_DATABASE: kids_marketplace
+    volumes:
+      - mongo-data:/data/db
+      - ./db/kids_marketplace_init.js:/docker-seed/kids_marketplace_init.js:ro
+      - ./db/mongo-init.sh:/docker-entrypoint-initdb.d/00-run-seed.sh:ro
+    networks:
+      - kidzcart-net
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+      start_period: 120s
+
+  redis:
+    image: redis:8-alpine
+    container_name: kidzcart-redis
+    command: redis-server --save 60 1 --loglevel warning
+    volumes:
+      - redis-data:/data
+    networks:
+      - kidzcart-net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+
+  rabbitmq:
+    image: rabbitmq:4-management-alpine
+    container_name: kidzcart-rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_DEFAULT_USER}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_DEFAULT_PASS}
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+    ports:
+      - "15672:15672"
+    networks:
+      - kidzcart-net
+
+  marketplace:
+    build: ./services/marketplace-service
+    image: kidzcart/marketplace:local
+    container_name: kidzcart-marketplace
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:mysql://mysql:3306/kids_marketplace_auth?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC
+      SPRING_DATASOURCE_USERNAME: ${MYSQL_USER}
+      SPRING_DATASOURCE_PASSWORD: ${MYSQL_PASSWORD}
+      JWT_SECRET: ${JWT_SECRET}
+    ports:
+      - "4001:4001"
+    networks:
+      - kidzcart-net
+    depends_on:
+      mysql:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:4001/health"]
+
+  achievement:
+    build: ./services/achievements-service
+    image: kidzcart/achievement:local
+    container_name: kidzcart-achievement
+    environment:
+      DonationsApi__BaseUrl: http://product:4002
+      JWT_SECRET: ${JWT_SECRET}
+    ports:
+      - "4006:4006"
+    networks:
+      - kidzcart-net
+    depends_on:
+      product:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:4006/health"]
+
+  product:
+    build: ./services/product-donation-service
+    image: kidzcart/product:local
+    container_name: kidzcart-product
+    command: ["node", "src/server.js"]
+    environment: &product-env
+      MONGO_URI: mongodb://mongo:27017/kids_marketplace
+      REDIS_URL: redis://redis:6379
+      MARKETPLACE_SERVICE_URL: http://marketplace:4001
+      ACHIEVEMENTS_SERVICE_URL: http://achievement:4006
+      RABBITMQ_URL: ${RABBITMQ_URL}
+    ports:
+      - "4002:4002"
+    networks:
+      - kidzcart-net
+    depends_on:
+      mongo:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_started   # connects on first use, no need to wait
+      marketplace:
+        condition: service_healthy
+    healthcheck:
+      # 127.0.0.1, not localhost: in Alpine "localhost" tries IPv6 first, and Node listens on IPv4.
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:4002/health"]
+
+  coupon-worker:
+    image: kidzcart/product:local
+    container_name: kidzcart-coupon-worker
+    command: ["node", "src/workers/couponWorker.js"]
+    environment: *product-env
+    networks:
+      - kidzcart-net
+    depends_on:
+      rabbitmq:
+        condition: service_started   # the worker retries until RabbitMQ is up
+      marketplace:
+        condition: service_healthy
+
+  notification-worker:
+    image: kidzcart/product:local
+    container_name: kidzcart-notification-worker
+    command: ["node", "src/workers/notificationWorker.js"]
+    environment: *product-env
+    networks:
+      - kidzcart-net
+    depends_on:
+      mongo:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_started   # the worker retries until RabbitMQ is up
+
+  # Local LLM runtime for the Gift Helper (CPU only, no GPU needed).
+  ollama:
+    image: ollama/ollama:${OLLAMA_IMAGE_TAG:-0.40.22}
+    container_name: kidzcart-ollama
+    environment:
+      # One model, one request at a time: keeps RAM use predictable.
+      OLLAMA_MAX_LOADED_MODELS: "1"
+      OLLAMA_NUM_PARALLEL: "1"
+    volumes:
+      - ollama-data:/root/.ollama
+    networks:
+      - kidzcart-net
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # One-off job: downloads the model (~1 GB) into the ollama-data volume, then exits.
+  # Later starts find the model already there and finish in a second.
+  ollama-pull:
+    image: ollama/ollama:${OLLAMA_IMAGE_TAG:-0.40.22}
+    container_name: kidzcart-ollama-pull
+    entrypoint: ["ollama", "pull", "${OLLAMA_MODEL:-qwen2.5:1.5b}"]
+    environment:
+      OLLAMA_HOST: http://ollama:11434
+    networks:
+      - kidzcart-net
+    depends_on:
+      ollama:
+        condition: service_healthy
+    restart: "no"
+
+  # AI Gift Helper (Python FastAPI). Until the model is downloaded it answers with
+  # rule-based picks ("source":"fallback"), so the shop does not wait for the download.
+  assistant:
+    build: ./services/assistant-service
+    image: kidzcart/assistant:local
+    container_name: kidzcart-assistant
+    environment:
+      PRODUCT_API_URL: http://product:4002
+      LLM_PROVIDER: ollama
+      OLLAMA_URL: http://ollama:11434
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen2.5:1.5b}
+      REDIS_URL: redis://redis:6379
+    ports:
+      - "4008:4008"
+    networks:
+      - kidzcart-net
+    depends_on:
+      product:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      ollama:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:4008/health', timeout=3)"]
+
+  frontend:
+    build: ./frontend/kids-marketplace-ui
+    image: kidzcart/frontend:local
+    container_name: kidzcart-frontend
+    ports:
+      - "4000:4000"
+    networks:
+      - kidzcart-net
+    depends_on:
+      marketplace:
+        condition: service_healthy
+      product:
+        condition: service_healthy
+      achievement:
+        condition: service_healthy
+      assistant:
+        condition: service_healthy
+
+volumes:
+  mysql-data:
+  mongo-data:
+  redis-data:
+  rabbitmq-data:
+  ollama-data:
+
+networks:
+  kidzcart-net:
